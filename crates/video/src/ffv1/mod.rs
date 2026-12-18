@@ -581,9 +581,19 @@ fn set_index_count(p: &Params) -> usize {
 // Output u16 samples, an encoder's temporary i32 planes, and the full bordered i32
 // slice working copy. Explicit padding matters for 1-pixel-wide/tall hostile frames.
 fn plane_store_bytes(w: u64, h: u64) -> Option<u64> {
+    sliced_plane_bytes(w, h, 1, 1)
+}
+
+/// [`plane_store_bytes`] for a plane cut by a slice raster of `num_h` by `num_v` places: the
+/// slices decode at once, so the bordered working copies of all of them are held together, each
+/// with its own border (three columns and two rows). Slices that cover several places have fewer
+/// borders; slice edges are multiples of the chroma subsampling, so the slices' planes add up to
+/// the frame's.
+fn sliced_plane_bytes(w: u64, h: u64, num_h: u64, num_v: u64) -> Option<u64> {
     let samples = w.checked_mul(h)?.checked_mul(6)?;
-    let border = w.checked_add(3)?.checked_mul(h.checked_add(2)?)?.checked_mul(4)?;
-    samples.checked_add(border)
+    let columns = w.checked_add(num_h.checked_mul(3)?)?;
+    let rows = h.checked_add(num_v.checked_mul(2)?)?;
+    samples.checked_add(columns.checked_mul(rows)?.checked_mul(4)?)
 }
 
 fn budget_error() -> Error {
@@ -597,7 +607,7 @@ fn check_frame_size(p: &Params, w: u32, h: u32) -> Result<()> {
     let mut bytes = 0u64;
     for plane in 0..p.plane_count() {
         let (pw, ph) = plane_dims(w as usize, h as usize, p.colorspace, p.shift, plane, p.chroma_planes);
-        let plane_bytes = plane_store_bytes(pw as u64, ph as u64).ok_or_else(budget_error)?;
+        let plane_bytes = sliced_plane_bytes(pw as u64, ph as u64, u64::from(p.num_h), u64::from(p.num_v)).ok_or_else(budget_error)?;
         bytes = bytes.checked_add(plane_bytes).ok_or_else(budget_error)?;
     }
     // Retained initial contexts, up to three active context classes, the packet's slice spans and
@@ -683,6 +693,56 @@ fn cover(covered: &mut [bool], num_h: usize, sx: usize, sy: usize, sw: usize, sh
     Ok(())
 }
 
+/// A slice whose header has been read: where its samples go, and what its states are kept under
+/// for the next frame.
+struct SliceHead {
+    rect: SliceRect,
+    place: usize,
+    size: (usize, usize),
+    set_idx: Vec<usize>,
+}
+
+/// What a slice's samples decode from: its data, and for a non-keyframe the states it continues. A
+/// keyframe's fresh states are made as its slice decodes ([`decode_slice`]), so only the slices
+/// decoding at the time hold states, not every slice of the frame.
+struct SliceWork<'a> {
+    input: SampleInput<'a>,
+    carried: Option<Vec<ClassStates>>,
+}
+
+/// A decoded slice: its planes, and its states when the stream carries them to the next frame.
+struct SliceDone {
+    coders: Vec<PlaneCoder>,
+    classes: Option<Vec<ClassStates>>,
+}
+
+/// Decode one slice's samples (an intra-only stream drops its states once it is done).
+fn decode_slice(p: &Params, work: SliceWork, head: &SliceHead) -> Result<SliceDone> {
+    let mut classes = match work.carried {
+        Some(classes) => classes,
+        None => make_classes(p, &head.set_idx)?,
+    };
+    let coders = decode_samples(p, work.input, head.rect, &mut classes)?;
+    Ok(SliceDone { coders, classes: (!p.intra).then_some(classes) })
+}
+
+/// Decode the samples of every slice: at once on the shared rayon pool with the `threads`
+/// feature, at most `threads` slices at a time when it is `Some` (runs of neighbouring slices, one
+/// run to a worker); one after another without the feature, on wasm32 or with `Some(1)`. The
+/// results are in slice order.
+fn decode_all(p: &Params, work: Vec<SliceWork>, heads: &[SliceHead], threads: Option<usize>) -> Vec<Result<SliceDone>> {
+    let one = |(work, head): (SliceWork, &SliceHead)| decode_slice(p, work, head);
+    #[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+    if heads.len() > 1 && threads != Some(1) {
+        use rayon::prelude::*;
+        let run = threads.map_or(1, |n| heads.len().div_ceil(n.max(1)));
+        return work.into_par_iter().zip(heads).chunks(run).flat_map_iter(|run| run.into_iter().map(one)).collect();
+    }
+    #[cfg(not(all(feature = "threads", not(target_arch = "wasm32"))))]
+    let _ = threads;
+    work.into_iter().zip(heads).map(one).collect()
+}
+
 /// Where a slice's samples come from after its header.
 enum SampleInput<'a> {
     Range(Rac<'a>),
@@ -708,6 +768,90 @@ fn golomb_after<'a>(mut rac: Rac, data: &'a [u8], sentinel: bool) -> Result<BitR
 /// packet for a large frame stops early.
 fn overran(rac: &Rac) -> Result<()> {
     if rac.overran() { Err(Error::Truncated) } else { Ok(()) }
+}
+
+/// Decode a slice's samples (section 4.7) into its planes' working copies.
+fn decode_samples(p: &Params, input: SampleInput, rect: SliceRect, classes: &mut [ClassStates]) -> Result<Vec<PlaneCoder>> {
+    let mut coders = make_planes(p, rect);
+    let bits = coded_bits(p);
+    match input {
+        SampleInput::Range(mut rac) => {
+            let t = &p.transitions;
+            let mask = (1i32 << bits) - 1;
+            // Section 3.3.1: the range coder's 16-bit YCbCr predictor.
+            let sixteen = p.colorspace == Colorspace::YCbCr && p.bits == 16;
+            let read = |rac: &mut Rac, c: &mut PlaneCoder, cls: &mut ClassStates, x: usize, y: usize| -> Result<()> {
+                let q = p.sets.get(cls.set).ok_or(Error::Invalid("quant table set index out of range"))?;
+                let (ctx, pred) = c.border.context(x, y, &q.tables, sixteen);
+                let (idx, neg) = if ctx < 0 { ((-ctx) as usize, true) } else { (ctx as usize, false) };
+                let state = cls.states.get_mut(idx.min(q.context_count - 1)).ok_or(Error::Invalid("context out of range"))?;
+                let mut d = rac.symbol(state, true, t);
+                if neg {
+                    d = -d;
+                }
+                let at = c.border.at(x, y);
+                c.border.buf[at] = (pred + d) & mask;
+                Ok(())
+            };
+            match p.colorspace {
+                Colorspace::YCbCr => {
+                    for (pl, c) in coders.iter_mut().enumerate() {
+                        let (pw, ph) = plane_dims(rect.w, rect.h, p.colorspace, p.shift, pl, p.chroma_planes);
+                        let cls = classes.get_mut(c.slot).ok_or(Error::Invalid("missing plane class"))?;
+                        for y in 0..ph {
+                            c.border.start_row(y);
+                            for x in 0..pw {
+                                read(&mut rac, c, cls, x, y)?;
+                            }
+                            c.border.end_row(y);
+                            overran(&rac)?;
+                        }
+                    }
+                }
+                Colorspace::Rgb => {
+                    for y in 0..rect.h {
+                        for c in coders.iter_mut() {
+                            let cls = classes.get_mut(c.slot).ok_or(Error::Invalid("missing plane class"))?;
+                            c.border.start_row(y);
+                            for x in 0..rect.w {
+                                read(&mut rac, c, cls, x, y)?;
+                            }
+                            c.border.end_row(y);
+                        }
+                        overran(&rac)?;
+                    }
+                }
+            }
+        }
+        SampleInput::Golomb(mut br) => match p.colorspace {
+            Colorspace::YCbCr => {
+                for (pl, c) in coders.iter_mut().enumerate() {
+                    let (pw, ph) = plane_dims(rect.w, rect.h, p.colorspace, p.shift, pl, p.chroma_planes);
+                    let cls = classes.get_mut(c.slot).ok_or(Error::Invalid("missing plane class"))?;
+                    // Section 3.8.2.2.1: `run_index` starts at 0 for each plane of a slice.
+                    let mut run_index = 0;
+                    for y in 0..ph {
+                        golomb_line(&mut br, p, c, cls, y, pw, &mut run_index)?;
+                    }
+                }
+            }
+            Colorspace::Rgb => {
+                // The planes take turns line by line; one `run_index` follows them all, starting
+                // at 0 for each slice. This departs from section 3.8.2.2.1, which resets it for each
+                // plane too: ffmpeg's RGB streams need the shared index. With one per plane, the
+                // `bgr0` streams of `ffmpegs_version_0_and_1_streams_decode_bit_exact` and
+                // `ffmpegs_golomb_rice_version_3_streams_decode_bit_exact` fail at frame 0.
+                let mut run_index = 0;
+                for y in 0..rect.h {
+                    for c in coders.iter_mut() {
+                        let cls = classes.get_mut(c.slot).ok_or(Error::Invalid("missing plane class"))?;
+                        golomb_line(&mut br, p, c, cls, y, rect.w, &mut run_index)?;
+                    }
+                }
+            }
+        },
+    }
+    Ok(coders)
 }
 
 /// A frame of zeros in the format `p` gives.
@@ -739,6 +883,8 @@ pub struct Decoder {
     height: u32,
     /// What the last frame left for a following non-keyframe; `None` after an error or a reset.
     carried: Mutex<Option<Carried>>,
+    /// The most slices decoded at once; `None` for as many as the shared pool runs ([`decode_all`]).
+    threads: Option<usize>,
 }
 
 impl Decoder {
@@ -754,7 +900,7 @@ impl Decoder {
             if plane_store_bytes(u64::from(width), u64::from(height)).is_none_or(|b| b > DECODE_MEMORY_BUDGET) {
                 return Err(budget_error());
             }
-            return Ok(Decoder { config: None, width, height, carried: Mutex::new(None) });
+            return Ok(Decoder { config: None, width, height, carried: Mutex::new(None), threads: None });
         }
         if config_record.len() < 5 {
             return Err(Error::Truncated);
@@ -769,7 +915,14 @@ impl Decoder {
             return Err(Error::Truncated);
         }
         check_frame_size(&params, width, height)?;
-        Ok(Decoder { config: Some(params), width, height, carried: Mutex::new(None) })
+        Ok(Decoder { config: Some(params), width, height, carried: Mutex::new(None), threads: None })
+    }
+
+    /// Like [`Decoder::new`], decoding at most `threads` slices of a frame at once (`1` decodes on
+    /// the calling thread; `0` is taken as `1`). [`Decoder::new`] decodes as many at once as the
+    /// shared rayon pool runs, with the `threads` feature.
+    pub fn with_threads(config_record: &[u8], width: u32, height: u32, threads: usize) -> Result<Decoder> {
+        Ok(Decoder { threads: Some(threads.max(1)), ..Decoder::new(config_record, width, height)? })
     }
 
     /// Transparency flag from the validated v3 configuration record; `None` for versions 0 and 1,
@@ -811,6 +964,10 @@ impl Decoder {
         // The states each slice ends with go back to its place, for the next frame.
         let mut slices = prev.map(|c| c.slices).unwrap_or_default();
         let mut keyframe = true;
+        // The headers in order: the first slice's keyframe flag decides what the others continue from.
+        let (mut heads, mut work) = (Vec::new(), Vec::new());
+        heads.try_reserve_exact(spans.len()).map_err(|_| budget_error())?;
+        work.try_reserve_exact(spans.len()).map_err(|_| budget_error())?;
         for (n, &(start, stop)) in spans.iter().enumerate() {
             let slice = &packet[start..stop];
             if p.ec && crc32(slice) != 0 {
@@ -851,8 +1008,8 @@ impl Decoder {
                 return Err(Error::Unsupported("slice boundaries that are not multiples of the chroma subsampling"));
             }
             let place = sy * p.num_h as usize + sx;
-            let mut classes = if keyframe {
-                make_classes(p, &set_idx)?
+            let carried = if keyframe {
+                None
             } else {
                 let before = slices.get_mut(place).and_then(Option::take);
                 let before = before.ok_or(Error::Invalid("a non-keyframe without the frame it continues"))?;
@@ -863,17 +1020,24 @@ impl Decoder {
                 if (0..set_idx.len()).any(|slot| p.uses_slot(slot) && before.set_idx.get(slot) != set_idx.get(slot)) {
                     return Err(Error::Unsupported("a non-keyframe that changes a slice's quantization table set"));
                 }
-                before.classes
+                Some(before.classes)
             };
             let input = if p.coder_type == 0 { SampleInput::Golomb(golomb_after(rac, data, true)?) } else { SampleInput::Range(rac) };
-            self.decode_slice(p, input, rect, &mut classes, &mut frame)?;
-            // Empty in an intra-only stream, which carries nothing.
-            if let Some(carried) = slices.get_mut(place) {
-                *carried = Some(SliceStates { size: (sw, sh), set_idx, classes });
-            }
+            heads.push(SliceHead { rect, place, size: (sw, sh), set_idx });
+            work.push(SliceWork { input, carried });
         }
         if covered.contains(&false) {
             return Err(Error::Invalid("a place on the slice raster without a slice"));
+        }
+        let decoded = decode_all(p, work, &heads, self.threads);
+        // Of the slices whose samples fail, the first in slice order gives the error.
+        for (head, done) in heads.into_iter().zip(decoded) {
+            let done = done?;
+            self.store(p, &done.coders, head.rect, &mut frame);
+            // An intra-only stream carries nothing: no `classes`, and `slices` is empty.
+            if let (Some(classes), Some(carried)) = (done.classes, slices.get_mut(head.place)) {
+                *carried = Some(SliceStates { size: head.size, set_idx: head.set_idx, classes });
+            }
         }
         let next = (!p.intra).then_some(Carried { params: None, slices });
         Ok((frame, next))
@@ -908,137 +1072,62 @@ impl Decoder {
         let mut frame = blank_frame(&p, self.width, self.height)?;
         let rect = SliceRect { x: 0, y: 0, w: self.width as usize, h: self.height as usize };
         let input = if p.coder_type == 0 { SampleInput::Golomb(golomb_after(rac, packet, false)?) } else { SampleInput::Range(rac) };
-        self.decode_slice(&p, input, rect, &mut classes, &mut frame)?;
+        let coders = decode_samples(&p, input, rect, &mut classes)?;
+        self.store(&p, &coders, rect, &mut frame);
         let slices = vec![Some(SliceStates { size: (1, 1), set_idx: vec![0; 3], classes })];
         Ok((frame, Some(Carried { params: Some(p), slices })))
     }
 
-    /// Decode a slice's samples (section 4.7) into `frame`.
-    fn decode_slice(&self, p: &Params, input: SampleInput, rect: SliceRect, classes: &mut [ClassStates], frame: &mut Frame) -> Result<()> {
-        let mut coders = make_planes(p, rect);
-        let bits = coded_bits(p);
-        match input {
-            SampleInput::Range(mut rac) => {
-                let t = &p.transitions;
-                let mask = (1i32 << bits) - 1;
-                // Section 3.3.1: the range coder's 16-bit YCbCr predictor.
-                let sixteen = p.colorspace == Colorspace::YCbCr && p.bits == 16;
-                let read = |rac: &mut Rac, c: &mut PlaneCoder, cls: &mut ClassStates, x: usize, y: usize| -> Result<()> {
-                    let q = p.sets.get(cls.set).ok_or(Error::Invalid("quant table set index out of range"))?;
-                    let (ctx, pred) = c.border.context(x, y, &q.tables, sixteen);
-                    let (idx, neg) = if ctx < 0 { ((-ctx) as usize, true) } else { (ctx as usize, false) };
-                    let state = cls.states.get_mut(idx.min(q.context_count - 1)).ok_or(Error::Invalid("context out of range"))?;
-                    let mut d = rac.symbol(state, true, t);
-                    if neg {
-                        d = -d;
-                    }
-                    let at = c.border.at(x, y);
-                    c.border.buf[at] = (pred + d) & mask;
-                    Ok(())
-                };
-                match p.colorspace {
-                    Colorspace::YCbCr => {
-                        for (pl, c) in coders.iter_mut().enumerate() {
-                            let (pw, ph) = plane_dims(rect.w, rect.h, p.colorspace, p.shift, pl, p.chroma_planes);
-                            let cls = classes.get_mut(c.slot).ok_or(Error::Invalid("missing plane class"))?;
-                            for y in 0..ph {
-                                c.border.start_row(y);
-                                for x in 0..pw {
-                                    read(&mut rac, c, cls, x, y)?;
-                                }
-                                c.border.end_row(y);
-                                overran(&rac)?;
-                            }
-                        }
-                    }
-                    Colorspace::Rgb => {
-                        for y in 0..rect.h {
-                            for c in coders.iter_mut() {
-                                let cls = classes.get_mut(c.slot).ok_or(Error::Invalid("missing plane class"))?;
-                                c.border.start_row(y);
-                                for x in 0..rect.w {
-                                    read(&mut rac, c, cls, x, y)?;
-                                }
-                                c.border.end_row(y);
-                            }
-                            overran(&rac)?;
-                        }
-                    }
-                }
-            }
-            SampleInput::Golomb(mut br) => match p.colorspace {
-                Colorspace::YCbCr => {
-                    for (pl, c) in coders.iter_mut().enumerate() {
-                        let (pw, ph) = plane_dims(rect.w, rect.h, p.colorspace, p.shift, pl, p.chroma_planes);
-                        let cls = classes.get_mut(c.slot).ok_or(Error::Invalid("missing plane class"))?;
-                        // Section 3.8.2.2.1: `run_index` starts at 0 for each plane of a slice.
-                        let mut run_index = 0;
-                        for y in 0..ph {
-                            golomb_line(&mut br, p, c, cls, y, pw, &mut run_index)?;
-                        }
-                    }
-                }
-                Colorspace::Rgb => {
-                    // The planes take turns line by line; one `run_index` follows them all, starting
-                    // at 0 for each slice. This departs from section 3.8.2.2.1, which resets it for each
-                    // plane too: ffmpeg's RGB streams need the shared index. With one per plane, the
-                    // `bgr0` streams of `ffmpegs_version_0_and_1_streams_decode_bit_exact` and
-                    // `ffmpegs_golomb_rice_version_3_streams_decode_bit_exact` fail at frame 0.
-                    let mut run_index = 0;
-                    for y in 0..rect.h {
-                        for c in coders.iter_mut() {
-                            let cls = classes.get_mut(c.slot).ok_or(Error::Invalid("missing plane class"))?;
-                            golomb_line(&mut br, p, c, cls, y, rect.w, &mut run_index)?;
-                        }
-                    }
-                }
-            },
-        }
-        self.store(p, &coders, rect, frame);
-        Ok(())
-    }
-
-    /// Copy a decoded slice into the frame, undoing the colour transform for RGB.
+    /// Copy a decoded slice into the frame row by row, undoing the colour transform for RGB.
     fn store(&self, p: &Params, coders: &[PlaneCoder], rect: SliceRect, frame: &mut Frame) {
         if p.colorspace == Colorspace::YCbCr {
             for (pl, c) in coders.iter().enumerate() {
                 let (pw, ph) = plane_dims(rect.w, rect.h, p.colorspace, p.shift, pl, p.chroma_planes);
                 let (fw, _) = plane_dims(self.width as usize, self.height as usize, p.colorspace, p.shift, pl, p.chroma_planes);
                 let (ox, oy) = if p.chroma_planes && (pl == 1 || pl == 2) { (rect.x >> p.shift.0, rect.y >> p.shift.1) } else { (rect.x, rect.y) };
+                let Some(plane) = frame.planes.get_mut(pl) else { return };
                 for y in 0..ph {
-                    for x in 0..pw {
-                        frame.planes[pl][(oy + y) * fw + ox + x] = c.border.buf[c.border.at(x, y)] as u16;
-                    }
+                    let (s, d) = (c.border.at(0, y), (oy + y) * fw + ox);
+                    let (Some(src), Some(dst)) = (c.border.buf.get(s..s + pw), plane.get_mut(d..d + pw)) else { return };
+                    dst.iter_mut().zip(src).for_each(|(o, &v)| *o = v as u16);
                 }
             }
             return;
         }
+        let [c0, c1, c2, alpha @ ..] = coders else { return };
+        let Some(([r_plane, g_plane, b_plane], extra)) = frame.planes.split_first_chunk_mut::<3>() else { return };
+        let mut alpha = match (alpha, extra) {
+            ([c3, ..], [a_plane, ..]) => Some((c3, a_plane)),
+            _ => None,
+        };
         let swapped = rct_swapped(p);
         let off = 1i32 << p.bits;
-        let fw = self.width as usize;
+        let (fw, w) = (self.width as usize, rect.w);
         for y in 0..rect.h {
-            for x in 0..rect.w {
-                let get = |i: usize| coders[i].border.buf[coders[i].border.at(x, y)];
-                let (yy, cb, cr) = (get(0), get(1) - off, get(2) - off);
-                let (r, g, b);
-                if swapped {
+            let (s, d) = (c0.border.at(0, y), (rect.y + y) * fw + rect.x);
+            fn row(c: &PlaneCoder, s: usize, w: usize) -> Option<&[i32]> {
+                c.border.buf.get(s..s + w)
+            }
+            let row = |c| row(c, s, w);
+            let (Some(s0), Some(s1), Some(s2)) = (row(c0), row(c1), row(c2)) else { return };
+            let (Some(r), Some(g), Some(b)) = (r_plane.get_mut(d..d + w), g_plane.get_mut(d..d + w), b_plane.get_mut(d..d + w)) else { return };
+            let samples = s0.iter().zip(s1).zip(s2).map(|((&yy, &cb), &cr)| (yy, cb - off, cr - off));
+            let out = r.iter_mut().zip(g.iter_mut()).zip(b.iter_mut());
+            if swapped {
+                for (((r, g), b), (yy, cb, cr)) in out.zip(samples) {
                     let bb = yy - ((cb + cr) >> 2);
-                    r = cr + bb;
-                    g = cb + bb;
-                    b = bb;
-                } else {
+                    (*r, *g, *b) = ((cr + bb) as u16, (cb + bb) as u16, bb as u16);
+                }
+            } else {
+                for (((r, g), b), (yy, cb, cr)) in out.zip(samples) {
                     let gg = yy - ((cb + cr) >> 2);
-                    r = cr + gg;
-                    g = gg;
-                    b = cb + gg;
+                    (*r, *g, *b) = ((cr + gg) as u16, gg as u16, (cb + gg) as u16);
                 }
-                let at = (rect.y + y) * fw + rect.x + x;
-                frame.planes[0][at] = r as u16;
-                frame.planes[1][at] = g as u16;
-                frame.planes[2][at] = b as u16;
-                if coders.len() > 3 {
-                    frame.planes[3][at] = get(3) as u16;
-                }
+            }
+            if let Some((c3, a_plane)) = alpha.as_mut()
+                && let (Some(src), Some(dst)) = (row(c3), a_plane.get_mut(d..d + w))
+            {
+                dst.iter_mut().zip(src).for_each(|(o, &v)| *o = v as u16);
             }
         }
     }

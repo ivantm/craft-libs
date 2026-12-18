@@ -519,7 +519,11 @@ impl Inner {
                     .zip(params.height)
                     .filter(|&(w, h)| w > 0 && h > 0)
                     .ok_or_else(|| VideoError::Malformed("FFV1: container dimensions are required".into()))?;
-                Ok(Inner::Ffv1(Box::new(crate::ffv1::Decoder::new(extradata, width, height)?)))
+                let decoder = match options.threads {
+                    Some(threads) => crate::ffv1::Decoder::with_threads(extradata, width, height, threads)?,
+                    None => crate::ffv1::Decoder::new(extradata, width, height)?,
+                };
+                Ok(Inner::Ffv1(Box::new(decoder)))
             }
             other => Err(VideoError::Unsupported(format!("no {} decoder in this build", other.name()))),
         }

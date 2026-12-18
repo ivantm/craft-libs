@@ -92,6 +92,24 @@ fn round_trips_with_several_slices() {
     assert_eq!(round_trip(&rgb, EncoderConfig { slices_h: 3, slices_v: 2, slice_crc: true }).planes, rgb.planes);
 }
 
+/// However many slices decode at once, the frame is the one coded: on the calling thread, a few at
+/// a time (runs of neighbouring slices, more slices than threads), or all at once.
+#[test]
+fn slices_decode_the_same_however_many_run_at_once() {
+    for (f, sh, sv) in [(frame(96, 72, Colorspace::YCbCr, 10, (1, 1), 3), 4, 3), (frame(50, 30, Colorspace::Rgb, 8, (0, 0), 4), 3, 2)] {
+        let enc = Encoder::new(&f, EncoderConfig { slices_h: sh, slices_v: sv, slice_crc: false }).expect("encoder");
+        let (config, packet) = (enc.config_record(), enc.encode(&f).expect("encode"));
+        for threads in [None, Some(1), Some(2), Some(5), Some(64)] {
+            let dec = match threads {
+                None => Decoder::new(&config, f.width, f.height),
+                Some(n) => Decoder::with_threads(&config, f.width, f.height, n),
+            };
+            let back = dec.expect("decoder").decode(&packet).expect("decode");
+            assert_eq!(back.planes, f.planes, "{:?} {sh}x{sv} slices, {threads:?} at once", f.colorspace);
+        }
+    }
+}
+
 #[test]
 fn encoder_refuses_what_it_cannot_write() {
     let f = frame(8, 8, Colorspace::YCbCr, 8, (1, 1), 3);

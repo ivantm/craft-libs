@@ -13,6 +13,7 @@ Clean-room FFV1 lossless video codec, written from RFC 9043. Feature `ffv1`.
 | Slices | any raster whose boundaries are multiples of the chroma subsampling (versions 0 and 1 have one slice) | the same |
 | Frames | keyframes and non-keyframes | keyframes only (`intra` 1) |
 | Error detection | slice and configuration record CRCs, checked | written |
+| Threads | with feature `threads`, a frame's slices decode at once on the shared rayon pool; `Decoder::with_threads` (and `TrackDecoder`'s thread cap) limits how many | one slice at a time |
 
 Not supported, and reported as `Error::Unsupported`: slice rasters whose boundaries fall inside a
 chroma sample, and a non-keyframe whose slice selects another Quantization Table Set than the frame
